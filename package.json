@@ -15,6 +15,14 @@
     "agent-orchestration"
   ],
   "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/60777flowers/dsh-gptgowork-plugin.git"
+  },
+  "homepage": "https://github.com/60777flowers/dsh-gptgowork-plugin#readme",
+  "bugs": {
+    "url": "https://github.com/60777flowers/dsh-gptgowork-plugin/issues"
+  },
   "main": "./index.js",
   "exports": {
     ".": "./index.js",
