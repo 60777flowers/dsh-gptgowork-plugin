@@ -1,0 +1,47 @@
+{
+  "name": "dsh-gptgowork-plugin",
+  "version": "0.1.0",
+  "private": false,
+  "type": "module",
+  "description": "Subagent supervision for the leading agent: a thin, fact-only progress board over objective session counters, plus lead-authored pressure messages for children that stall, skip verification, stop without finishing, or run out of context.",
+  "keywords": [
+    "dsh",
+    "deepseek-harness",
+    "cordis",
+    "plugin",
+    "subagent",
+    "supervision",
+    "multi-agent",
+    "agent-orchestration"
+  ],
+  "license": "MIT",
+  "main": "./index.js",
+  "exports": {
+    ".": "./index.js",
+    "./client": "./client.js",
+    "./cordis.patch.yml": "./cordis.patch.yml",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "index.js",
+    "client.js",
+    "cordis.patch.yml",
+    "README.md",
+    "assets/mascot.jpg"
+  ],
+  "engines": {
+    "node": ">=20"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "immediately": true,
+      "inject": [
+        "@deepseek-ai/dsh-client-ui-settings"
+      ]
+    }
+  }
+}

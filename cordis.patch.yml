@@ -1,0 +1,32 @@
+# 子代理监督：看板 + 主代理加压 + 事后复盘。
+#
+# 一行 host 插件，注册四个工具（child_board / child_nudge / child_peek /
+# child_handoff）、一段提示词，以及一段每次请求重建的看板上下文。
+# 判定全部来自子会话的客观计数，不读子代理正文（除非主代理主动 peek）；
+# 不自动发消息——是否加压、加多重，都由主代理决定。
+- insert:
+    - id: gptgowork
+      name: 'dsh-gptgowork-plugin'
+      config:
+        # 总开关。只在困难数学问题上用的话，平时设成 false：
+        # 插件照常加载但什么都不注册（没有工具、没有提示词、没有看板），
+        # 打开后下一个请求即可用，不需要卸载/重装。
+        enabled: true
+        # 数学任务节奏：允许长时间思考。>15 分钟完全没有事件才算 stalled。
+        stallMs: 900000
+        # 5–15 分钟静默只标「长思考」，不算偷懒；主代理可 peek 看它在想什么。
+        thinkMs: 300000
+        # 少于 2 次工具调用就结束，基本等于没动手。
+        minToolCalls: 2
+        # 上下文占用到 70% 算吃紧，90% 算已废（该换新上下文，别再加压）。
+        contextHot: 0.7
+        contextDead: 0.9
+        # 看板每次请求注入；关掉则只有工具可用。
+        board: true
+        # 注入看板最多几行（此外还保留最近 2 条刚结束的）。
+        boardMaxRows: 6
+        toolNames:
+          board: child_board
+          nudge: child_nudge
+          peek: child_peek
+          handoff: child_handoff
