@@ -130,9 +130,33 @@ window.__ModuleLoader__.load({
 
     function BoardPage() {
       const [state, setState] = useState({ status: 'loading', data: null, error: '' })
+      const [enabled, setEnabled] = useState(null)
+      const [busy, setBusy] = useState(false)
       const timer = useRef(null)
 
+      const readState = useCallback(async () => {
+        try {
+          const response = await fetch('/api/gptgowork/state', {
+            credentials: 'same-origin',
+            headers: { accept: 'application/json' },
+          })
+          if (!response.ok) throw new Error(`HTTP ${response.status}`)
+          const body = await response.json()
+          const on = body && body.enabled === true
+          setEnabled(on)
+          return on
+        } catch {
+          setEnabled(null)
+          return false
+        }
+      }, [])
+
       const load = useCallback(async () => {
+        const on = await readState()
+        if (!on) {
+          setState({ status: 'off', data: null, error: '' })
+          return
+        }
         try {
           const response = await fetch(API, { credentials: 'same-origin', headers: { accept: 'application/json' } })
           if (!response.ok) throw new Error(`HTTP ${response.status}`)
@@ -142,7 +166,26 @@ window.__ModuleLoader__.load({
         } catch (error) {
           setState((prev) => ({ status: 'error', data: prev.data, error: String(error && error.message ? error.message : error) }))
         }
-      }, [])
+      }, [readState])
+
+      const toggle = useCallback(async () => {
+        const next = enabled !== true
+        setBusy(true)
+        try {
+          await fetch('/api/gptgowork/enabled', {
+            method: 'POST',
+            credentials: 'same-origin',
+            headers: { 'content-type': 'application/json', accept: 'application/json' },
+            body: JSON.stringify({ enabled: next }),
+          })
+        } catch {
+          // 写配置会让插件重载，这一拍请求可能断掉；状态由下一轮轮询确认真实结果。
+        }
+        setTimeout(() => {
+          setBusy(false)
+          void load()
+        }, 900)
+      }, [enabled, load])
 
       useEffect(() => {
         let alive = true
@@ -178,12 +221,32 @@ window.__ModuleLoader__.load({
           'div',
           { style: styles.head },
           h('span', { style: styles.title }, '子代理看板'),
+          h(
+            'span',
+            { style: { ...styles.muted, color: enabled === true ? '#2f9e44' : enabled === false ? '#868e96' : undefined } },
+            enabled === true ? '监督已开启' : enabled === false ? '监督已关闭' : '状态未知',
+          ),
           h('span', { style: styles.muted }, state.status === 'loading' ? '读取中…' : stamp ? `更新于 ${stamp}` : ''),
           state.status === 'error' ? h('span', { style: { ...styles.muted, color: '#c92a2a' } }, `读取失败：${state.error}`) : null,
           h('span', { style: { flex: 1 } }),
+          h(
+            'button',
+            {
+              style: { ...styles.button, opacity: busy ? 0.6 : 1 },
+              disabled: busy || enabled === null,
+              onClick: () => void toggle(),
+            },
+            busy ? '切换中…' : enabled === true ? '关闭监督' : '开启监督',
+          ),
           h('button', { style: styles.button, onClick: () => void load() }, '刷新'),
         ),
-        groups.length === 0
+        enabled === false
+          ? h(
+              'div',
+              { style: styles.muted },
+              '总开关已关闭：四个工具、提示词段落、看板注入都不会注册（平时不占 token）。点「开启监督」后对下一个请求生效。',
+            )
+          : groups.length === 0
           ? h(
               'div',
               { style: styles.muted },

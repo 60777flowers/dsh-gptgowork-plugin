@@ -401,17 +401,20 @@ function makeTool({ name, description, parameters, outputProperties, render, exe
  */
 export function apply(ctx, config = {}) {
   const cfg = resolveConfig(config)
-  // 总开关：关掉时这个插件对运行时完全不可见。
-  if (!cfg.enabled) {
-    ctx.logger?.info?.(
-      'gptgowork: 总开关关闭（config.enabled: false）—— 不注册工具、不加提示词、不注入看板；需要时把它打开即可，不用卸载。',
-    )
-    return
-  }
   const boardCache = new Map()
   const dirty = new Set()
   const refreshing = new Set()
   let disposed = false
+
+  // 控制面先注册、且不受总开关约束：否则关掉之后就再也没有入口把它点回来。
+  // 只有"状态 / 开关 / 插画"三条路由常驻，工具、提示词、看板、看板路由仍受开关管。
+  mountWhenReady(mountControlRoutes)
+  if (!cfg.enabled) {
+    ctx.logger?.info?.(
+      'gptgowork: 总开关关闭（config.enabled: false）—— 工具、提示词、看板都不注册；面板仍在，随时可以点开。',
+    )
+    return
+  }
 
   const sessions = () => ctx.get('sessions')
   const projections = () => ctx.get('sessionProjections')
@@ -817,38 +820,74 @@ export function apply(ctx, config = {}) {
     }),
   )
 
-  // ── 面板路由：给浏览器半个插件读快照 ────────────────────────
-  // 只读、同源、需要登录 cookie（connection.fetch 负责鉴权）。面板轮询它，
-  // 因此这里不读持久化日志，冷会话如实标 unknown。
-  // 用 ctx.inject 等 connection 就绪：启动时它可能比本行晚加载，
-  // 直接 ctx.get 会拿到 undefined，路由就永远不注册（浏览器侧表现为 404）。
-  function registerBoardRoute(connection) {
+  // ── 面板路由 ────────────────────────────────────────────────
+  // 只读、同源、需要登录 cookie（connection.fetch 负责鉴权）。
+  // `requestBody` 合法值只有 'buffered' | 'streaming'（ConnectionRequestBodyMode），
+  // 写别的值会让共享处理器把请求判成 400。
+  //
+  // 分两层：
+  //   · 控制面（状态 / 开关 / 插画）—— 永远注册，总开关关掉后仍能点回来；
+  //   · 看板数据 —— 只在功能面开启时注册。
+  function boardJson(value, status = 200) {
+    return new Response(JSON.stringify(value), {
+      status,
+      headers: { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' },
+    })
+  }
+
+  /** 找到本插件自己的 loader 行，供 configEditor 改总开关。 */
+  function ownEntry() {
+    const editor = ctx.get('configEditor')
+    if (!editor || typeof editor.entries !== 'function') return { editor, entry: undefined }
+    const entries = editor.entries()
+    const entry = entries.find((candidate) => {
+      if (!candidate) return false
+      const name = candidate.name ?? candidate.options?.name
+      const id = String(candidate.id ?? '')
+      return name === 'dsh-gptgowork-plugin' || id === 'gptgowork' || id.endsWith(':gptgowork')
+    })
+    return { editor, entry }
+  }
+
+  function mountControlRoutes(connection) {
     if (!connection || !connection.fetch || typeof connection.fetch.register !== 'function') return undefined
     const disposers = []
+
+    // 当前总开关状态（面板据此决定显示"已关闭"还是表格）。
     disposers.push(
       connection.fetch.register({
-        path: '/api/gptgowork/board',
+        path: '/api/gptgowork/state',
         methods: ['GET'],
-        // 合法值只有 'buffered' | 'streaming'（ConnectionRequestBodyMode）。
-        // 写 'none' 会让共享处理器把这个请求判成 400。
         requestBody: 'buffered',
-        fetch: async () => {
+        fetch: async () => boardJson({ ok: true, enabled: cfg.enabled, at: Date.now() }),
+      }),
+    )
+
+    // 翻转总开关：写回本条 loader 行的 config，再按正常加载路径生效。
+    disposers.push(
+      connection.fetch.register({
+        path: '/api/gptgowork/enabled',
+        methods: ['POST'],
+        requestBody: 'buffered',
+        fetch: async (request) => {
+          let want
           try {
-            const snapshot = await boardSnapshot()
-            return new Response(JSON.stringify(snapshot), {
-              status: 200,
-              headers: { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' },
-            })
-          } catch (error) {
-            return new Response(
-              JSON.stringify({ ok: false, error: String(error && error.message ? error.message : error) }),
-              { status: 500, headers: { 'content-type': 'application/json; charset=utf-8' } },
-            )
+            const body = await request.json()
+            want = body && body.enabled === true
+          } catch {
+            return boardJson({ ok: false, error: '请求体需要 JSON：{"enabled": true|false}' }, 400)
           }
+          const { editor, entry } = ownEntry()
+          if (!editor || typeof editor.edit !== 'function' || !entry) {
+            return boardJson({ ok: false, error: '找不到本条 loader 行，无法写配置' }, 500)
+          }
+          await editor.edit(entry, (current, inherited) => ({ ...inherited, ...current, enabled: want }))
+          return boardJson({ ok: true, enabled: want })
         },
       }),
     )
-    // 面板插画：包里读一次、内存缓存，浏览器同源取图自带 cookie。
+
+    // 面板插画：包里读一次、内存缓存。
     disposers.push(
       connection.fetch.register({
         path: '/api/gptgowork/asset',
@@ -866,19 +905,43 @@ export function apply(ctx, config = {}) {
         },
       }),
     )
+
     return () => {
       for (const dispose of disposers) void dispose?.()
     }
   }
 
-  if (ctx.get('connection') !== undefined) {
-    ctx.effect(() => registerBoardRoute(ctx.get('connection')))
-  } else {
+  /** 看板数据路由：只在功能面开启时挂。 */
+  function mountBoardRoute(connection) {
+    if (!connection || !connection.fetch || typeof connection.fetch.register !== 'function') return undefined
+    return connection.fetch.register({
+      path: '/api/gptgowork/board',
+      methods: ['GET'],
+      requestBody: 'buffered',
+      fetch: async () => {
+        try {
+          return boardJson(await boardSnapshot())
+        } catch (error) {
+          return boardJson({ ok: false, error: String(error && error.message ? error.message : error) }, 500)
+        }
+      },
+    })
+  }
+
+  /** connection 可能比本行晚加载：早到就直接挂，晚到就等它就绪。 */
+  function mountWhenReady(mount) {
+    if (ctx.get('connection') !== undefined) {
+      ctx.effect(() => mount(ctx.get('connection')))
+      return
+    }
     ctx.inject(['connection'], (scoped) => {
-      const disposer = registerBoardRoute(scoped.connection)
+      const disposer = mount(scoped.connection)
       return () => disposer?.()
     })
   }
+
+  // 功能面已经确认开启，挂看板数据路由（控制面在上面已经挂过）。
+  mountWhenReady(mountBoardRoute)
 
   /**
    * 面板用的全量快照：每个有子代理的顶层会话一组。
