@@ -179,12 +179,12 @@ window.__ModuleLoader__.load({
             body: JSON.stringify({ enabled: next }),
           })
         } catch {
-          // 写配置会让插件重载，这一拍请求可能断掉；状态由下一轮轮询确认真实结果。
+          // 软开关不重载插件；万一这一拍失败，状态由下一轮轮询确认真实结果。
         }
         setTimeout(() => {
           setBusy(false)
           void load()
-        }, 900)
+        }, 250)
       }, [enabled, load])
 
       useEffect(() => {
@@ -244,7 +244,7 @@ window.__ModuleLoader__.load({
           ? h(
               'div',
               { style: styles.muted },
-              '总开关已关闭：四个工具、提示词段落、看板注入都不会注册（平时不占 token）。点「开启监督」后对下一个请求生效。',
+              '监督已关闭：四个工具、提示词段落、看板注入都不在运行时里（不占 token）。点「开启监督」立即生效，不需要重启或刷新页面。',
             )
           : groups.length === 0
           ? h(

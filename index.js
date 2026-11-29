@@ -15,6 +15,10 @@
  * @module dsh-gptgowork-plugin
  */
 
+import { mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { homedir } from 'node:os'
+import { join } from 'node:path'
+
 /** Cordis 插件名。 */
 export const name = 'gptgowork'
 
@@ -24,10 +28,38 @@ let mascotCache
 
 async function mascotBytes() {
   if (mascotCache === undefined) {
-    const { readFile } = await import('node:fs/promises')
-    mascotCache = new Uint8Array(await readFile(MASCOT_PATH))
+    // readFileSync 返回 Buffer，可以直接当 Response body。
+    mascotCache = readFileSync(MASCOT_PATH)
   }
   return mascotCache
+}
+
+/**
+ * 软开关：状态只存在插件自己的数据目录里，不走 profile 配置。
+ * 切换时在运行时装卸工具与提示词，不重载插件、不写 loader。
+ */
+const STATE_DIR = join(process.env.DSH_HOME || join(homedir(), '.dsh'), 'plugins-data', 'dsh-gptgowork-plugin')
+const STATE_FILE = join(STATE_DIR, 'state.json')
+
+/** 读总开关：文件不存在 / 解析失败 / 字段不是 boolean 都回落 fallback。 */
+function readSoftEnabled(fallback) {
+  try {
+    const parsed = JSON.parse(readFileSync(STATE_FILE, 'utf8'))
+    return parsed && typeof parsed.enabled === 'boolean' ? parsed.enabled : fallback
+  } catch {
+    return fallback
+  }
+}
+
+/** 写总开关：目录不在就建，内容永远是合法 JSON。 */
+function writeSoftEnabled(value) {
+  try {
+    mkdirSync(STATE_DIR, { recursive: true })
+    writeFileSync(STATE_FILE, `${JSON.stringify({ enabled: value === true }, null, 2)}\n`, 'utf8')
+    return true
+  } catch {
+    return false
+  }
 }
 
 /** 需要的 Host 服务。 */
@@ -35,8 +67,8 @@ export const inject = ['tools', 'subagents', 'systemPrompt']
 
 const DEFAULTS = {
   /**
-   * 总开关。false 时这个插件什么都不注册（不给工具、不加提示词、不注入看板），
-   * 只留一行日志——专门给"只在困难数学问题上开"的用法。
+   * 总开关的**初始默认值**。真正的状态在 state.json（软开关），
+   * 面板切换会覆盖它；这里只决定第一次运行时是开还是关。
    */
   enabled: true,
   stallMs: 900_000,
@@ -401,20 +433,18 @@ function makeTool({ name, description, parameters, outputProperties, render, exe
  */
 export function apply(ctx, config = {}) {
   const cfg = resolveConfig(config)
+  // 软开关：config.enabled 只是初值；之后一律读 state.json，不再写回配置。
+  let softOn = readSoftEnabled(cfg.enabled)
   const boardCache = new Map()
   const dirty = new Set()
   const refreshing = new Set()
+  const featureDisposers = []
   let disposed = false
 
-  // 控制面先注册、且不受总开关约束：否则关掉之后就再也没有入口把它点回来。
-  // 只有"状态 / 开关 / 插画"三条路由常驻，工具、提示词、看板、看板路由仍受开关管。
+  // 控制面最先挂、且永不卸载：否则关掉之后就再也没有入口把它点回来。
+  // 常驻的是"状态 / 开关 / 插画"三条路由，外加一条看板数据路由（关着时回空快照）；
+  // 工具、提示词段落、看板注入属于功能面，由软开关在运行时装卸。
   mountWhenReady(mountControlRoutes)
-  if (!cfg.enabled) {
-    ctx.logger?.info?.(
-      'gptgowork: 总开关关闭（config.enabled: false）—— 工具、提示词、看板都不注册；面板仍在，随时可以点开。',
-    )
-    return
-  }
 
   const sessions = () => ctx.get('sessions')
   const projections = () => ctx.get('sessionProjections')
@@ -620,205 +650,240 @@ export function apply(ctx, config = {}) {
     return undefined
   }
 
-  // ── 工具 1：看板 ──────────────────────────────────────────────
-  ctx.tools.register(
-    makeTool({
-      name: cfg.toolNames.board,
-      description:
-        '列出当前直接子代理的客观进度：步数、工具调用、写文件次数、编译次数、空闲秒数、上下文占用，以及一条判定（no-build/build-red/dropped/stalled/empty/think/context-hot/context-dead/ok）。判定只看会话计数，不看子代理自己的说法。子代理运行期间、以及它报告完成之后各调用一次。',
-      parameters: {
-        type: 'object',
-        properties: {
-          includeSettled: {
-            type: 'boolean',
-            description: '是否包含已经结束的子代理（默认 true；只看在跑的设 false）。',
+  // ── 功能面：四个工具 + 提示词段落 + 看板上下文，可随时装卸 ────────
+  /** 记一个 disposer，返回原值，便于 `track(ctx.tools.register(...))` 一行内联。 */
+  function track(disposer) {
+    featureDisposers.push(disposer)
+    return disposer
+  }
+
+  /**
+   * 装上功能面（幂等）：已经在装就直接返回，重复点「开启」不会重复注册。
+   * 每个 register 都返回 dispose，收进 featureDisposers，关闭时逐个调用。
+   */
+  function mountFeatures() {
+    if (featureDisposers.length > 0) return
+
+    // ── 工具 1：看板 ──────────────────────────────────────────────
+    track(ctx.tools.register(
+      makeTool({
+        name: cfg.toolNames.board,
+        description:
+          '列出当前直接子代理的客观进度：步数、工具调用、写文件次数、编译次数、空闲秒数、上下文占用，以及一条判定（no-build/build-red/dropped/stalled/empty/think/context-hot/context-dead/ok）。判定只看会话计数，不看子代理自己的说法。子代理运行期间、以及它报告完成之后各调用一次。',
+        parameters: {
+          type: 'object',
+          properties: {
+            includeSettled: {
+              type: 'boolean',
+              description: '是否包含已经结束的子代理（默认 true；只看在跑的设 false）。',
+            },
           },
+          additionalProperties: false,
         },
-        additionalProperties: false,
-      },
-      outputProperties: {
-        text: { type: 'string', description: '看板文本。' },
-        modelSwitch: { type: 'string', description: 'Host 开关 on / off。' },
-      },
-      render: (_args, value) => [{ type: 'text', text: value.text }],
-      async execute(args, exec) {
-        const agent = exec.agent
-        if (!agent) return { text: 'child_board 需要一个发起它的会话。', modelSwitch: 'off' }
-        if (isSubagent(agent)) return { text: 'child_board 只给顶层会话用；子代理请直接干活。', modelSwitch: 'off' }
-        const { rows, switch: sw } = await readBoard(agent, { includeSettled: args.includeSettled !== false })
-        const switchLine = `Host 开关 ${sw.host ? 'on' : `off（${sw.reason}）`} · 本会话可换模型 ${sw.here ? '是' : '否'}`
-        if (rows.length === 0) {
-          return { text: `当前没有子代理。${switchLine}。`, modelSwitch: sw.host ? 'on' : 'off' }
-        }
-        const now = Date.now()
-        const lines = rows.map((row) => factLine(row, now))
-        const flagged = rows.some((row) => {
-          const judged = classify({ ...row.counters, live: row.live, readable: row.readable, context: row.context }, cfg, now)
-          return judged.verdict !== 'ok' && judged.verdict !== 'think'
-        })
-        const body = [`子代理 ${rows.length} 个（${switchLine}）`, ...lines]
-        if (flagged) body.push(LEGEND)
-        if (!sw.host) body.push('提醒用户：打开 Plugins → 子智能体 → 模型选择，子代理才能换模型。')
-        else if (!sw.here) body.push('本会话未记录授权清单：要给子代理换模型请开新会话；本会话内仍可按原模型委派。')
-        return { text: body.join('\n'), modelSwitch: sw.host ? 'on' : 'off' }
-      },
-    }),
-  )
-
-  // ── 工具 2：加压 ──────────────────────────────────────────────
-  ctx.tools.register(
-    makeTool({
-      name: cfg.toolNames.nudge,
-      description:
-        '给一个直接子代理发一条加压消息。facts 必须来自 child_board 的实测值（步数/工具数/编译次数/错误）。不设死线、不设字数、不要命令输出或路径——审查压力留在你这边：你从看板判断，再从它这里要「实质增量」。L1=进度核对（正在攻哪一步、相比上一轮推进了什么），L2=实质增量（论断/前提/依据，或卡在哪），L3=收口（推进到哪+关键论断+卡点，否则换人）。运行中的子代理会在最近的步边界收到；空闲的子代理会被唤起一轮。',
-      parameters: {
-        type: 'object',
-        properties: {
-          child: { type: 'string', description: '子代理 id（可只给 child_board 显示的前缀）或它的 label。' },
-          level: { type: 'string', enum: ['L1', 'L2', 'L3'], description: '压力级别。' },
-          facts: { type: 'array', items: { type: 'string' }, description: '来自看板的客观事实，逐条写。' },
-          demand: { type: 'string', description: '可选：这一轮你想听到的具体增量或卡点。别写成命令清单，也别规定它该怎么做。' },
+        outputProperties: {
+          text: { type: 'string', description: '看板文本。' },
+          modelSwitch: { type: 'string', description: 'Host 开关 on / off。' },
         },
-        required: ['child', 'level'],
-        additionalProperties: false,
-      },
-      outputProperties: {
-        text: { type: 'string', description: '投递结果。' },
-      },
-      render: (_args, value) => [{ type: 'text', text: value.text }],
-      async execute(args, exec) {
-        const agent = exec.agent
-        if (!agent) throw new Error('child_nudge 需要一个发起它的会话')
-        if (isSubagent(agent)) throw new Error('child_nudge 只给顶层会话用')
-
-        const level = String(args.level || 'L1').toUpperCase()
-        if (!LEVELS.has(level)) throw new Error('level 必须是 L1、L2 或 L3')
-        const demand = String(args.demand || '').trim()
-        const facts = Array.isArray(args.facts)
-          ? args.facts.map((fact) => String(fact)).filter((fact) => fact.length > 0)
-          : []
-
-        const catalog = await ctx.subagents.listChildren(agent.id)
-        const target = matchChild(catalog, args.child)
-        if (target.mode !== 'continuable') {
-          throw new Error(
-            `这个子代理是 ${target.mode} 模式，不能接收后续消息；只有本地 continuable（spawn）子代理能被加压。`,
-          )
-        }
-        const sleeping = agentOf(target.id) === undefined
-        const body = composePressure(level, facts, demand)
-        await ctx.subagents.sendMessage(agent, target.id, [{ type: 'text', text: body }], { signal: exec.signal })
-        const label = target.label || shortId(target.id)
-        const note = sleeping ? '\n（它当时已空闲：这条消息会为它开始**新一轮**激活，而不是让旧轮继续。）' : ''
-        return { text: `已向「${label}」加压 ${level}：\n${body}${note}` }
-      },
-    }),
-  )
-
-  // ── 工具 3：瞄一眼它在想什么 ──────────────────────────────────
-  ctx.tools.register(
-    makeTool({
-      name: cfg.toolNames.peek,
-      description:
-        '看一个正在运行的子代理最近两步的思考与正文片段（默认尾部 1200 字）。用于判断「长思考是在推进还是在原地打转」：若片段显示它在重复同一个论点、反复读同一处、或只在自我复述，就加压；若在逼近一个具体子目标，就让它继续。只读最近的推理片段，不代替它自己的交付。',
-      parameters: {
-        type: 'object',
-        properties: {
-          child: { type: 'string', description: '子代理 id（前缀即可）或 label。' },
-          chars: { type: 'number', description: '最多返回多少字符，默认 1200，上限 4000。' },
-        },
-        required: ['child'],
-        additionalProperties: false,
-      },
-      outputProperties: {
-        text: { type: 'string', description: '思考片段与计数摘要。' },
-      },
-      render: (_args, value) => [{ type: 'text', text: value.text }],
-      async execute(args, exec) {
-        const agent = exec.agent
-        if (!agent) throw new Error('child_peek 需要一个发起它的会话')
-        if (isSubagent(agent)) throw new Error('child_peek 只给顶层会话用')
-
-        const limit = Math.min(4000, Math.max(200, finite(args.chars, 1200)))
-        const catalog = await ctx.subagents.listChildren(agent.id)
-        const target = matchChild(catalog, args.child)
-        const loaded = await loadEvents(target)
-        if (!loaded) {
-          return {
-            text: `「${target.label || shortId(target.id)}」的日志读不到，没有思考片段可看。它的最终报告以完成通知为准。`,
+        render: (_args, value) => [{ type: 'text', text: value.text }],
+        async execute(args, exec) {
+          if (!softOn) throw new Error('监督已关闭：在面板里点「开启监督」。')
+          const agent = exec.agent
+          if (!agent) return { text: 'child_board 需要一个发起它的会话。', modelSwitch: 'off' }
+          if (isSubagent(agent)) return { text: 'child_board 只给顶层会话用；子代理请直接干活。', modelSwitch: 'off' }
+          const { rows, switch: sw } = await readBoard(agent, { includeSettled: args.includeSettled !== false })
+          const switchLine = `Host 开关 ${sw.host ? 'on' : `off（${sw.reason}）`} · 本会话可换模型 ${sw.here ? '是' : '否'}`
+          if (rows.length === 0) {
+            return { text: `当前没有子代理。${switchLine}。`, modelSwitch: sw.host ? 'on' : 'off' }
           }
-        }
-        const counters = scan(loaded.events, target.createdAt)
-        const context = loaded.session ? contextUse(projections(), loaded.session) : undefined
-        const live = agentOf(target.id) !== undefined
-        const judged = classify({ ...counters, live, readable: true, context }, cfg, Date.now())
-        const seen = peekThinking(loaded.events, limit)
-        const head = `${target.label || shortId(target.id)} · ${live ? 'running' : 'settled'} · ${counters.steps}步/${counters.toolCalls}工具/${counters.writes}写/${counters.builds}编译 · ctx${context ? percent(context.ratio) : '?'} · ${judged.verdict}`
-        if (!seen) return { text: `${head}\n还没有可读的思考片段（它尚未产出 assistant 消息）。` }
-        return { text: `${head}\n\n${seen.text}` }
-      },
-    }),
-  )
-
-  // ── 工具 4：上下文交接 ────────────────────────────────────────
-  ctx.tools.register(
-    makeTool({
-      name: cfg.toolNames.handoff,
-      description:
-        '给上下文已经吃满的子代理想换新上下文时用：生成一份交接包（它改过哪些文件、最后一次编译错误、它当前给出的结论），并在 stop=true 时先中断它，避免它继续烧一个已经废掉的上下文。把交接包贴进新 subagent 的提示词，新子代理从现状接手而不是从零重来。',
-      parameters: {
-        type: 'object',
-        properties: {
-          child: { type: 'string', description: '子代理 id（前缀即可）或 label。' },
-          stop: { type: 'boolean', description: '是否先中断它（默认 false；决定要换人时再设 true）。' },
-          chars: { type: 'number', description: '结论片段最多多少字符，默认 800。' },
+          const now = Date.now()
+          const lines = rows.map((row) => factLine(row, now))
+          const flagged = rows.some((row) => {
+            const judged = classify({ ...row.counters, live: row.live, readable: row.readable, context: row.context }, cfg, now)
+            return judged.verdict !== 'ok' && judged.verdict !== 'think'
+          })
+          const body = [`子代理 ${rows.length} 个（${switchLine}）`, ...lines]
+          if (flagged) body.push(LEGEND)
+          if (!sw.host) body.push('提醒用户：打开 Plugins → 子智能体 → 模型选择，子代理才能换模型。')
+          else if (!sw.here) body.push('本会话未记录授权清单：要给子代理换模型请开新会话；本会话内仍可按原模型委派。')
+          return { text: body.join('\n'), modelSwitch: sw.host ? 'on' : 'off' }
         },
-        required: ['child'],
-        additionalProperties: false,
-      },
-      outputProperties: {
-        text: { type: 'string', description: '交接包 + 是否已中断。' },
-      },
-      render: (_args, value) => [{ type: 'text', text: value.text }],
-      async execute(args, exec) {
-        const agent = exec.agent
-        if (!agent) throw new Error('child_handoff 需要一个发起它的会话')
-        if (isSubagent(agent)) throw new Error('child_handoff 只给顶层会话用')
+      }),
+    ))
 
-        const catalog = await ctx.subagents.listChildren(agent.id)
-        const target = matchChild(catalog, args.child)
-        const label = target.label || shortId(target.id)
-        const loaded = await loadEvents(target)
-        if (!loaded) {
-          return { text: `「${label}」的日志读不到，交接包做不出来。若要接手，请让用户把它的最终报告贴给你。` }
-        }
+    // ── 工具 2：加压 ──────────────────────────────────────────────
+    track(ctx.tools.register(
+      makeTool({
+        name: cfg.toolNames.nudge,
+        description:
+          '给一个直接子代理发一条加压消息。facts 必须来自 child_board 的实测值（步数/工具数/编译次数/错误）。不设死线、不设字数、不要命令输出或路径——审查压力留在你这边：你从看板判断，再从它这里要「实质增量」。L1=进度核对（正在攻哪一步、相比上一轮推进了什么），L2=实质增量（论断/前提/依据，或卡在哪），L3=收口（推进到哪+关键论断+卡点，否则换人）。运行中的子代理会在最近的步边界收到；空闲的子代理会被唤起一轮。',
+        parameters: {
+          type: 'object',
+          properties: {
+            child: { type: 'string', description: '子代理 id（可只给 child_board 显示的前缀）或它的 label。' },
+            level: { type: 'string', enum: ['L1', 'L2', 'L3'], description: '压力级别。' },
+            facts: { type: 'array', items: { type: 'string' }, description: '来自看板的客观事实，逐条写。' },
+            demand: { type: 'string', description: '可选：这一轮你想听到的具体增量或卡点。别写成命令清单，也别规定它该怎么做。' },
+          },
+          required: ['child', 'level'],
+          additionalProperties: false,
+        },
+        outputProperties: {
+          text: { type: 'string', description: '投递结果。' },
+        },
+        render: (_args, value) => [{ type: 'text', text: value.text }],
+        async execute(args, exec) {
+          if (!softOn) throw new Error('监督已关闭：在面板里点「开启监督」。')
+          const agent = exec.agent
+          if (!agent) throw new Error('child_nudge 需要一个发起它的会话')
+          if (isSubagent(agent)) throw new Error('child_nudge 只给顶层会话用')
 
-        const counters = scan(loaded.events, target.createdAt)
-        const context = loaded.session ? contextUse(projections(), loaded.session) : undefined
-        const files = touchedFiles(loaded.events)
-        const conclusion = lastBody(loaded.events, Math.min(2000, Math.max(200, finite(args.chars, 800))))
+          const level = String(args.level || 'L1').toUpperCase()
+          if (!LEVELS.has(level)) throw new Error('level 必须是 L1、L2 或 L3')
+          const demand = String(args.demand || '').trim()
+          const facts = Array.isArray(args.facts)
+            ? args.facts.map((fact) => String(fact)).filter((fact) => fact.length > 0)
+            : []
 
-        let stopped = false
-        if (args.stop === true) {
-          ctx.subagents.interrupt(target.id, { kind: 'ancestor', agent })
-          stopped = true
-        }
+          const catalog = await ctx.subagents.listChildren(agent.id)
+          const target = matchChild(catalog, args.child)
+          if (target.mode !== 'continuable') {
+            throw new Error(
+              `这个子代理是 ${target.mode} 模式，不能接收后续消息；只有本地 continuable（spawn）子代理能被加压。`,
+            )
+          }
+          const sleeping = agentOf(target.id) === undefined
+          const body = composePressure(level, facts, demand)
+          await ctx.subagents.sendMessage(agent, target.id, [{ type: 'text', text: body }], { signal: exec.signal })
+          const label = target.label || shortId(target.id)
+          const note = sleeping ? '\n（它当时已空闲：这条消息会为它开始**新一轮**激活，而不是让旧轮继续。）' : ''
+          return { text: `已向「${label}」加压 ${level}：\n${body}${note}` }
+        },
+      }),
+    ))
 
-        const lines = [`交接包：${label} (${shortId(target.id)})`]
-        lines.push(`- 它做到：${counters.steps}步 / ${counters.toolCalls}次工具 / ${counters.writes}次写文件 / ${counters.builds}次编译`)
-        if (context) lines.push(`- 上下文：已用 ${percent(context.ratio)}（${context.used}/${context.window} tokens）`)
-        if (counters.buildOutcome === 'red') lines.push(`- 最后一次编译：红（${counters.lastBuildError}）`)
-        else if (counters.buildOutcome === 'ok') lines.push('- 最后一次编译：绿')
-        else if (counters.builds > 0) lines.push('- 最后一次编译：结果未知（调用过但没看到结果）')
-        else lines.push('- 编译：从未跑过')
-        lines.push(`- 它碰过的文件：${files.length > 0 ? files.join('、') : '无（只读工作）'}`)
-        if (conclusion) lines.push(`- 它当前的结论（原样截取）：\n${conclusion}`)
-        if (stopped) lines.push('- 已中断该子代理；它未认领的 inbox 工作保留。')
-        lines.push('用法：把上面整段贴进新的 subagent 提示词，并写明「从现状接手，不要重做已完成部分」。')
-        return { text: lines.join('\n') }
-      },
-    }),
-  )
+    // ── 工具 3：瞄一眼它在想什么 ──────────────────────────────────
+    track(ctx.tools.register(
+      makeTool({
+        name: cfg.toolNames.peek,
+        description:
+          '看一个正在运行的子代理最近两步的思考与正文片段（默认尾部 1200 字）。用于判断「长思考是在推进还是在原地打转」：若片段显示它在重复同一个论点、反复读同一处、或只在自我复述，就加压；若在逼近一个具体子目标，就让它继续。只读最近的推理片段，不代替它自己的交付。',
+        parameters: {
+          type: 'object',
+          properties: {
+            child: { type: 'string', description: '子代理 id（前缀即可）或 label。' },
+            chars: { type: 'number', description: '最多返回多少字符，默认 1200，上限 4000。' },
+          },
+          required: ['child'],
+          additionalProperties: false,
+        },
+        outputProperties: {
+          text: { type: 'string', description: '思考片段与计数摘要。' },
+        },
+        render: (_args, value) => [{ type: 'text', text: value.text }],
+        async execute(args, exec) {
+          if (!softOn) throw new Error('监督已关闭：在面板里点「开启监督」。')
+          const agent = exec.agent
+          if (!agent) throw new Error('child_peek 需要一个发起它的会话')
+          if (isSubagent(agent)) throw new Error('child_peek 只给顶层会话用')
+
+          const limit = Math.min(4000, Math.max(200, finite(args.chars, 1200)))
+          const catalog = await ctx.subagents.listChildren(agent.id)
+          const target = matchChild(catalog, args.child)
+          const loaded = await loadEvents(target)
+          if (!loaded) {
+            return {
+              text: `「${target.label || shortId(target.id)}」的日志读不到，没有思考片段可看。它的最终报告以完成通知为准。`,
+            }
+          }
+          const counters = scan(loaded.events, target.createdAt)
+          const context = loaded.session ? contextUse(projections(), loaded.session) : undefined
+          const live = agentOf(target.id) !== undefined
+          const judged = classify({ ...counters, live, readable: true, context }, cfg, Date.now())
+          const seen = peekThinking(loaded.events, limit)
+          const head = `${target.label || shortId(target.id)} · ${live ? 'running' : 'settled'} · ${counters.steps}步/${counters.toolCalls}工具/${counters.writes}写/${counters.builds}编译 · ctx${context ? percent(context.ratio) : '?'} · ${judged.verdict}`
+          if (!seen) return { text: `${head}\n还没有可读的思考片段（它尚未产出 assistant 消息）。` }
+          return { text: `${head}\n\n${seen.text}` }
+        },
+      }),
+    ))
+
+    // ── 工具 4：上下文交接 ────────────────────────────────────────
+    track(ctx.tools.register(
+      makeTool({
+        name: cfg.toolNames.handoff,
+        description:
+          '给上下文已经吃满的子代理想换新上下文时用：生成一份交接包（它改过哪些文件、最后一次编译错误、它当前给出的结论），并在 stop=true 时先中断它，避免它继续烧一个已经废掉的上下文。把交接包贴进新 subagent 的提示词，新子代理从现状接手而不是从零重来。',
+        parameters: {
+          type: 'object',
+          properties: {
+            child: { type: 'string', description: '子代理 id（前缀即可）或 label。' },
+            stop: { type: 'boolean', description: '是否先中断它（默认 false；决定要换人时再设 true）。' },
+            chars: { type: 'number', description: '结论片段最多多少字符，默认 800。' },
+          },
+          required: ['child'],
+          additionalProperties: false,
+        },
+        outputProperties: {
+          text: { type: 'string', description: '交接包 + 是否已中断。' },
+        },
+        render: (_args, value) => [{ type: 'text', text: value.text }],
+        async execute(args, exec) {
+          if (!softOn) throw new Error('监督已关闭：在面板里点「开启监督」。')
+          const agent = exec.agent
+          if (!agent) throw new Error('child_handoff 需要一个发起它的会话')
+          if (isSubagent(agent)) throw new Error('child_handoff 只给顶层会话用')
+
+          const catalog = await ctx.subagents.listChildren(agent.id)
+          const target = matchChild(catalog, args.child)
+          const label = target.label || shortId(target.id)
+          const loaded = await loadEvents(target)
+          if (!loaded) {
+            return { text: `「${label}」的日志读不到，交接包做不出来。若要接手，请让用户把它的最终报告贴给你。` }
+          }
+
+          const counters = scan(loaded.events, target.createdAt)
+          const context = loaded.session ? contextUse(projections(), loaded.session) : undefined
+          const files = touchedFiles(loaded.events)
+          const conclusion = lastBody(loaded.events, Math.min(2000, Math.max(200, finite(args.chars, 800))))
+
+          let stopped = false
+          if (args.stop === true) {
+            ctx.subagents.interrupt(target.id, { kind: 'ancestor', agent })
+            stopped = true
+          }
+
+          const lines = [`交接包：${label} (${shortId(target.id)})`]
+          lines.push(`- 它做到：${counters.steps}步 / ${counters.toolCalls}次工具 / ${counters.writes}次写文件 / ${counters.builds}次编译`)
+          if (context) lines.push(`- 上下文：已用 ${percent(context.ratio)}（${context.used}/${context.window} tokens）`)
+          if (counters.buildOutcome === 'red') lines.push(`- 最后一次编译：红（${counters.lastBuildError}）`)
+          else if (counters.buildOutcome === 'ok') lines.push('- 最后一次编译：绿')
+          else if (counters.builds > 0) lines.push('- 最后一次编译：结果未知（调用过但没看到结果）')
+          else lines.push('- 编译：从未跑过')
+          lines.push(`- 它碰过的文件：${files.length > 0 ? files.join('、') : '无（只读工作）'}`)
+          if (conclusion) lines.push(`- 它当前的结论（原样截取）：\n${conclusion}`)
+          if (stopped) lines.push('- 已中断该子代理；它未认领的 inbox 工作保留。')
+          lines.push('用法：把上面整段贴进新的 subagent 提示词，并写明「从现状接手，不要重做已完成部分」。')
+          return { text: lines.join('\n') }
+        },
+      }),
+    ))
+
+    // 提示词段落与看板上下文也归功能面管：关掉后连 token 都不占。
+    track(mountPromptSection())
+    if (cfg.board) track(mountBoardContext())
+  }
+
+  /** 卸下功能面：逐个 dispose，已经卸过的忽略。 */
+  function unmountFeatures() {
+    while (featureDisposers.length > 0) {
+      const dispose = featureDisposers.pop()
+      try {
+        dispose?.()
+      } catch {
+        // 已经卸载过了：忽略。
+      }
+    }
+  }
 
   // ── 面板路由 ────────────────────────────────────────────────
   // 只读、同源、需要登录 cookie（connection.fetch 负责鉴权）。
@@ -826,27 +891,13 @@ export function apply(ctx, config = {}) {
   // 写别的值会让共享处理器把请求判成 400。
   //
   // 分两层：
-  //   · 控制面（状态 / 开关 / 插画）—— 永远注册，总开关关掉后仍能点回来；
-  //   · 看板数据 —— 只在功能面开启时注册。
+  //   · 控制面（状态 / 开关 / 插画）—— 永远注册，软开关关掉后仍能点回来；
+  //   · 看板数据 —— 也常挂，但开关关着时只回空快照（工具与提示词此时已卸载）。
   function boardJson(value, status = 200) {
     return new Response(JSON.stringify(value), {
       status,
       headers: { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' },
     })
-  }
-
-  /** 找到本插件自己的 loader 行，供 configEditor 改总开关。 */
-  function ownEntry() {
-    const editor = ctx.get('configEditor')
-    if (!editor || typeof editor.entries !== 'function') return { editor, entry: undefined }
-    const entries = editor.entries()
-    const entry = entries.find((candidate) => {
-      if (!candidate) return false
-      const name = candidate.name ?? candidate.options?.name
-      const id = String(candidate.id ?? '')
-      return name === 'dsh-gptgowork-plugin' || id === 'gptgowork' || id.endsWith(':gptgowork')
-    })
-    return { editor, entry }
   }
 
   function mountControlRoutes(connection) {
@@ -859,29 +910,35 @@ export function apply(ctx, config = {}) {
         path: '/api/gptgowork/state',
         methods: ['GET'],
         requestBody: 'buffered',
-        fetch: async () => boardJson({ ok: true, enabled: cfg.enabled, at: Date.now() }),
+        fetch: async () => boardJson({ ok: true, enabled: softOn }),
       }),
     )
 
-    // 翻转总开关：写回本条 loader 行的 config，再按正常加载路径生效。
+    // 翻转软开关：只写 state.json，然后在运行时装卸工具与提示词——
+    // 不碰配置、不重载插件，所以面板和这一拍请求都不会断。
     disposers.push(
       connection.fetch.register({
         path: '/api/gptgowork/enabled',
         methods: ['POST'],
         requestBody: 'buffered',
         fetch: async (request) => {
-          let want
+          let body
           try {
-            const body = await request.json()
-            want = body && body.enabled === true
+            body = await request.json()
           } catch {
             return boardJson({ ok: false, error: '请求体需要 JSON：{"enabled": true|false}' }, 400)
           }
-          const { editor, entry } = ownEntry()
-          if (!editor || typeof editor.edit !== 'function' || !entry) {
-            return boardJson({ ok: false, error: '找不到本条 loader 行，无法写配置' }, 500)
+          if (!body || typeof body.enabled !== 'boolean') {
+            return boardJson({ ok: false, error: 'enabled 必须是 true 或 false' }, 400)
           }
-          await editor.edit(entry, (current, inherited) => ({ ...inherited, ...current, enabled: want }))
+          const want = body.enabled
+          if (!writeSoftEnabled(want)) {
+            ctx.logger?.warn?.(`gptgowork: 写状态文件失败（${STATE_FILE}）—— 这次切换只在本次运行内有效。`)
+          }
+          softOn = want
+          if (want) mountFeatures()
+          else unmountFeatures()
+          ctx.logger?.info?.(`gptgowork: 软开关 -> ${want ? 'on' : 'off'}（工具已${want ? '注册' : '移除'}）`)
           return boardJson({ ok: true, enabled: want })
         },
       }),
@@ -911,7 +968,7 @@ export function apply(ctx, config = {}) {
     }
   }
 
-  /** 看板数据路由：只在功能面开启时挂。 */
+  /** 看板数据路由：无条件常挂；软开关关着时直接回空快照，面板据此显示"已关闭"。 */
   function mountBoardRoute(connection) {
     if (!connection || !connection.fetch || typeof connection.fetch.register !== 'function') return undefined
     return connection.fetch.register({
@@ -919,6 +976,7 @@ export function apply(ctx, config = {}) {
       methods: ['GET'],
       requestBody: 'buffered',
       fetch: async () => {
+        if (!softOn) return boardJson({ ok: true, enabled: false, groups: [] })
         try {
           return boardJson(await boardSnapshot())
         } catch (error) {
@@ -940,7 +998,7 @@ export function apply(ctx, config = {}) {
     })
   }
 
-  // 功能面已经确认开启，挂看板数据路由（控制面在上面已经挂过）。
+  // 看板数据路由无条件常挂：开关关着时它自己回空快照，所以面板随时能点回来。
   mountWhenReady(mountBoardRoute)
 
   /**
@@ -999,34 +1057,39 @@ export function apply(ctx, config = {}) {
       }
       groups.push({ id: String(agent.id), title, modelSwitch: sw, children: rows })
     }
-    return { ok: true, at: now, groups, enabled: cfg.enabled }
+    return { ok: true, at: now, groups, enabled: softOn }
   }
 
   // ── 提示词 ────────────────────────────────────────────────────
-  ctx.systemPrompt.section({
-    name: 'tool:gptgowork',
-    order: ctx.systemPrompt.getSectionOrder('TOOL_SUBAGENT'),
-    text: (context) => {
-      if (context.agent && isSubagent(context.agent)) return ''
-      if (ctx.tools.get(cfg.toolNames.board, context.scope) === undefined) return ''
-      return [
-        `Delegate with \`subagent\`, and supervise with \`${cfg.toolNames.board}\`.`,
-        `Use \`${cfg.toolNames.board}\` to notice anomalies in behaviour — steps, tool calls, builds, context — and read the child's own report for substance: counters show activity, they cannot judge a proof.`,
-        `Rows that usually deserve a look: no-build, build-red, dropped, stalled, tool-hung. That is a starting point, not a permission check: press whenever the task itself tells you the work is drifting.`,
-        `If a row reads think, you may \`${cfg.toolNames.peek}\` into its last reasoning to see whether it is closing on a subgoal or going in circles. Leaving it alone is a valid answer.`,
-        `Press with \`${cfg.toolNames.nudge}\`: facts copied from the board, plus what you want to hear about the actual advance.`,
-        `Give the child room: state the goal and let it own both the method it uses and the standard it works to. Never prescribe tactics, never demand command transcripts, file paths or diffs, and set no deadlines or word limits — those push your review burden onto the model that should be doing the mathematics.`,
-        `A spent context rarely improves with pressure; a handoff plus a fresh child is one option, not the only one.`,
-      ].join(' ')
-    },
-  })
+  /** 返回 section 的 disposer，交给 mountFeatures 收集。 */
+  function mountPromptSection() {
+    return ctx.systemPrompt.section({
+      name: 'tool:gptgowork',
+      order: ctx.systemPrompt.getSectionOrder('TOOL_SUBAGENT'),
+      text: (context) => {
+        if (context.agent && isSubagent(context.agent)) return ''
+        if (ctx.tools.get(cfg.toolNames.board, context.scope) === undefined) return ''
+        return [
+          `Delegate with \`subagent\`, and supervise with \`${cfg.toolNames.board}\`.`,
+          `Use \`${cfg.toolNames.board}\` to notice anomalies in behaviour — steps, tool calls, builds, context — and read the child's own report for substance: counters show activity, they cannot judge a proof.`,
+          `Rows that usually deserve a look: no-build, build-red, dropped, stalled, tool-hung. That is a starting point, not a permission check: press whenever the task itself tells you the work is drifting.`,
+          `If a row reads think, you may \`${cfg.toolNames.peek}\` into its last reasoning to see whether it is closing on a subgoal or going in circles. Leaving it alone is a valid answer.`,
+          `Press with \`${cfg.toolNames.nudge}\`: facts copied from the board, plus what you want to hear about the actual advance.`,
+          `Give the child room: state the goal and let it own both the method it uses and the standard it works to. Never prescribe tactics, never demand command transcripts, file paths or diffs, and set no deadlines or word limits — those push your review burden onto the model that should be doing the mathematics.`,
+          `A spent context rarely improves with pressure; a handoff plus a fresh child is one option, not the only one.`,
+        ].join(' ')
+      },
+    })
+  }
 
   // ── 看板上下文：每次请求重建 ──────────────────────────────────
-  if (cfg.board) {
-    ctx.systemPrompt.context({
+  /** 返回 context 的 disposer；`text` 里再加一道 softOn 兜底（正常卸载后根本走不到）。 */
+  function mountBoardContext() {
+    return ctx.systemPrompt.context({
       name: 'gptgowork:board',
       order: ctx.systemPrompt.getContextOrder('SUBAGENT_DELEGATION') + 1,
       text: (context) => {
+        if (!softOn) return ''
         if (!context.agent) return ''
         const snapshot = boardCache.get(context.agent.id)
         if (!snapshot) return ''
@@ -1050,6 +1113,15 @@ export function apply(ctx, config = {}) {
     }
   })
 
+  // 装配：软开关开着就装功能面；关着就只留控制面，面板随时能点回来。
+  if (softOn) {
+    mountFeatures()
+  } else {
+    ctx.logger?.info?.(
+      'gptgowork: 软开关关闭（state.json: enabled=false）—— 工具、提示词、看板注入都不注册；面板仍在，随时可以点开。',
+    )
+  }
+
   // 启动自检：开关没开会一直提示，直到用户打开。
   const initial = modelSwitch(undefined)
   if (!initial.host) {
@@ -1060,6 +1132,7 @@ export function apply(ctx, config = {}) {
 
   ctx.effect(() => () => {
     disposed = true
+    unmountFeatures()
     boardCache.clear()
     dirty.clear()
     refreshing.clear()

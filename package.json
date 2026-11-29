@@ -1,6 +1,6 @@
-﻿{
+{
   "name": "dsh-gptgowork-plugin",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "private": false,
   "type": "module",
   "description": "Subagent supervision for the leading agent: a thin, fact-only progress board over objective session counters, plus lead-authored pressure messages for children that stall, skip verification, stop without finishing, or run out of context.",
